@@ -1,0 +1,19 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: demo-app-tls
+  namespace: demo-app
+spec:
+  secretName: demo-app-tls
+  duration: 2h
+  renewBefore: 1h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+  dnsNames:
+    - demo-app.demo-app.svc
+    - demo-app.demo-app.svc.cluster.local
+  issuerRef:
+    name: internal-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io

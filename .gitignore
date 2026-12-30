@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Local environment
+.env
+.env.*
+*.log
+.DS_Store
+
+# Kubernetes and kind leftovers
+kubeconfig
+*.kubeconfig
+.kind/
+
+# Editor
+.idea/
+.vscode/
+*~
