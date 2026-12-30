@@ -1,0 +1,202 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stale-subpath-app
+  namespace: demo-app
+  labels:
+    app: stale-subpath-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stale-subpath-app
+  template:
+    metadata:
+      labels:
+        app: stale-subpath-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: stale-subpath-app
+          image: demo-app:local
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-c", "import time\nwhile True:\n    time.sleep(3600)"]
+          volumeMounts:
+            - name: credentials
+              mountPath: /secrets/api_key
+              subPath: api_key
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: credentials
+          secret:
+            secretName: demo-app-credentials
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stale-env-app
+  namespace: demo-app
+  labels:
+    app: stale-env-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stale-env-app
+  template:
+    metadata:
+      labels:
+        app: stale-env-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: stale-env-app
+          image: demo-app:local
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-c", "import time\nwhile True:\n    time.sleep(3600)"]
+          envFrom:
+            - secretRef:
+                name: demo-app-credentials
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stale-tls-app
+  namespace: demo-app
+  labels:
+    app: stale-tls-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stale-tls-app
+  template:
+    metadata:
+      labels:
+        app: stale-tls-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: stale-tls-app
+          image: stale-tls-app:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: https
+              containerPort: 8443
+          volumeMounts:
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: tls
+          secret:
+            secretName: demo-app-tls
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stale-tls-app
+  namespace: demo-app
+  labels:
+    app: stale-tls-app
+spec:
+  selector:
+    app: stale-tls-app
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+    - name: https
+      port: 8443
+      targetPort: 8443

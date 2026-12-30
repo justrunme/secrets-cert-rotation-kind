@@ -1,13 +1,16 @@
 CLUSTER_NAME ?= secrets-lab
 PYTHON ?= python3
 
-.PHONY: up verify test down clean
+.PHONY: up verify audit test down clean
 
 up:
 	bash scripts/setup.sh
 
 verify:
 	bash scripts/verify-rotation.sh
+
+audit:
+	bash scripts/verify-audit.sh
 
 test:
 	$(PYTHON) -m pytest tests/
