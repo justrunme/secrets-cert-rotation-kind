@@ -59,3 +59,33 @@ secret fingerprint: 6a2c7e33fe7e2f53997ccb964e965a5f281e144f8b0b27b4f46cb07ab64a
 ## Scope
 
 Vault runs in dev mode with a lab token and cert-manager uses an internal self-signed CA. Production deployments require HA Vault with Kubernetes auth and an external PKI or ACME issuer.
+
+## v0.1.0 verification
+
+This section records the verified GitHub Actions CI results for v0.1.0 from 2026-12-30.
+
+- Release / PR: v0.1.0 (PR #1: https://github.com/justrunme/secrets-cert-rotation-kind/pull/1)
+- Date: 2026-12-30
+- Environment: GitHub Actions ubuntu-latest, kind single-node cluster, cert-manager, Vault 1.17 (dev mode), External Secrets Operator, k8s-secret-audit v0.1.0
+- CI Run URL: https://github.com/justrunme/secrets-cert-rotation-kind/actions/runs/52807755314
+
+### Jobs
+
+- unit: success (21 passed in 2.83s)
+- e2e: success (5m43s)
+
+### Live kind stale secret and certificate audit findings
+
+Command: `scripts/verify-audit.sh`
+
+- critical CERT_ENDPOINT_MISMATCH on Service demo-app/stale-tls-app:8443 (served serial 772C92A118CEEBF1405FC667D4D309C070143A99 vs Secret demo-app-tls serial 1B61810D317878AFC9934A6C45E8D07A015DCB6A)
+- high CERT_EXPIRING_SOON on Secret demo-app/demo-app-tls (0.1 days remaining on 2h lab cert)
+- high SUBPATH_SECRET_MOUNT on Deployment demo-app/stale-subpath-app (/secrets/api_key)
+- medium ENV_SECRET_NO_RELOAD on Deployment demo-app/stale-env-app
+- Healthy Deployment demo-app: 0 findings
+- SARIF v2.1.0 artifact audit-sarif uploaded (1858 bytes)
+- Prometheus --serve /metrics endpoint verified with k8s_secret_audit_findings_total
+
+### Scope note
+
+Verified on a single-node kind cluster with Vault dev mode and internal self-signed CA; TLS probing from outside the cluster used --tls-target port-forward mappings.
