@@ -1,0 +1,57 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8s-secret-audit
+  labels:
+    app.kubernetes.io/name: k8s-secret-audit
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "secrets", "services", "namespaces"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-secret-audit
+  labels:
+    app.kubernetes.io/name: k8s-secret-audit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-secret-audit
+subjects:
+  - kind: ServiceAccount
+    name: k8s-secret-audit
+    namespace: k8s-secret-audit
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8s-secret-audit-events
+  labels:
+    app.kubernetes.io/name: k8s-secret-audit
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-secret-audit-events
+  labels:
+    app.kubernetes.io/name: k8s-secret-audit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-secret-audit-events
+subjects:
+  - kind: ServiceAccount
+    name: k8s-secret-audit
+    namespace: k8s-secret-audit

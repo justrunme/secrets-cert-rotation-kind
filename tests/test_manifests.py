@@ -25,7 +25,14 @@ def iter_yaml_docs(path: Path):
 
 def load_all_manifests():
     docs = []
-    for folder in (ROOT / "manifests", ROOT / "kind"):
+    folders = (
+        ROOT / "manifests",
+        ROOT / "kind",
+        ROOT / "deploy",
+    )
+    for folder in folders:
+        if not folder.exists():
+            continue
         for path in sorted(folder.rglob("*.yaml")):
             loaded = list(iter_yaml_docs(path))
             assert loaded, f"{path} contained no YAML documents"
@@ -47,29 +54,33 @@ def find_docs(kind: str, name: str | None = None):
 
 def test_all_yaml_files_parse():
     docs = load_all_manifests()
-    assert docs, "expected YAML documents under manifests/ and kind/"
+    assert docs, "expected YAML documents under manifests/, kind/, and deploy/"
     for path, doc in docs:
         assert isinstance(doc, dict), f"{path} document is not a mapping"
-        if path.name != "cluster.yaml":
-            assert "apiVersion" in doc, f"{path} missing apiVersion"
-            assert "kind" in doc, f"{path} missing kind"
-            assert "metadata" in doc, f"{path} missing metadata"
+        if path.name in {"cluster.yaml", "kustomization.yaml"}:
+            continue
+        assert "apiVersion" in doc, f"{path} missing apiVersion"
+        assert "kind" in doc, f"{path} missing kind"
+        assert "metadata" in doc, f"{path} missing metadata"
 
 
-def test_kind_cluster_is_single_node():
+def test_kind_cluster_is_multi_node():
     docs = list(iter_yaml_docs(ROOT / "kind" / "cluster.yaml"))
     assert len(docs) == 1
     cluster = docs[0]
     assert cluster["apiVersion"] == "kind.x-k8s.io/v1alpha4"
     assert cluster["kind"] == "Cluster"
     nodes = cluster["nodes"]
-    assert len(nodes) == 1
-    assert nodes[0]["role"] == "control-plane"
+    roles = [node["role"] for node in nodes]
+    assert roles.count("control-plane") == 1
+    assert roles.count("worker") == 2
+    assert len(nodes) == 3
 
 
 def test_namespaces_include_vault_and_demo_app():
     names = {doc["metadata"]["name"] for _, doc in find_docs("Namespace")}
-    assert names == {"vault", "demo-app"}
+    assert {"vault", "demo-app"}.issubset(names)
+    assert "k8s-secret-audit" in names
 
 
 def test_demo_app_runs_non_root_with_readonly_root():
@@ -112,27 +123,48 @@ def test_external_secret_refresh_interval():
     assert keys == {"api_key", "db_password"}
 
 
-def test_vault_dev_listens_on_8200_with_health_probe():
+def test_vault_tls_file_storage_listens_on_8200():
     deployments = find_docs("Deployment", "vault")
     assert len(deployments) == 1
-    container = deployments[0][1]["spec"]["template"]["spec"]["containers"][0]
+    spec = deployments[0][1]["spec"]["template"]["spec"]
+    container = spec["containers"][0]
     assert container["image"] == "hashicorp/vault:1.17"
-    env = {item["name"]: item["value"] for item in container["env"]}
-    assert env["VAULT_DEV_ROOT_TOKEN_ID"] == "lab-root-token"
-    assert container["readinessProbe"]["httpGet"]["path"] == "/v1/sys/health"
+    command = " ".join(container.get("command") or []) + " " + " ".join(
+        container.get("args") or []
+    )
+    assert "server" in command
+    assert "-dev" not in command
     assert container["ports"][0]["containerPort"] == 8200
+    config_maps = find_docs("ConfigMap", "vault-config")
+    assert len(config_maps) == 1
+    hcl = config_maps[0][1]["data"]["vault.hcl"]
+    assert 'listener "tcp"' in hcl
+    assert "tls_cert_file" in hcl
+    assert "tls_key_file" in hcl
+    assert 'storage "file"' in hcl
+    assert 'path = "/vault/data"' in hcl
+    assert "vault server -dev" not in hcl
 
 
-def test_secret_store_points_at_in_cluster_vault():
+def test_secret_store_points_at_tls_vault():
     stores = find_docs("SecretStore", "vault-backend")
     assert len(stores) == 1
     vault = stores[0][1]["spec"]["provider"]["vault"]
-    assert vault["server"] == "http://vault.vault.svc.cluster.local:8200"
+    assert vault["server"] == "https://vault.vault.svc.cluster.local:8200"
     assert vault["path"] == "secret"
-    secrets = find_docs("Secret", "vault-token")
-    assert secrets
-    annotations = secrets[0][1]["metadata"].get("annotations", {})
-    assert "lab-only" in annotations.get("secrets-lab/purpose", "")
+    ca_provider = vault["caProvider"]
+    assert ca_provider["name"]
+    assert ca_provider["key"]
+
+
+def test_projected_subpath_fixture_exists():
+    deployments = find_docs("Deployment", "stale-projected-app")
+    assert len(deployments) == 1
+    spec = deployments[0][1]["spec"]["template"]["spec"]
+    volumes = spec["volumes"]
+    assert any("projected" in volume for volume in volumes)
+    mounts = spec["containers"][0]["volumeMounts"]
+    assert any(mount.get("subPath") for mount in mounts)
 
 
 def _write_cert(cert_path: Path, key_path: Path) -> None:

@@ -2,9 +2,15 @@
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-secrets-lab}"
-VAULT_TOKEN="${VAULT_TOKEN:-lab-root-token}"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+
+vault_root_token() {
+  kubectl -n vault get secret vault-init -o jsonpath='{.data.root-token}' \
+    | python3 -c 'import base64,sys; print(base64.b64decode(sys.stdin.read()).decode())'
+}
+
+VAULT_TOKEN="${VAULT_TOKEN:-$(vault_root_token)}"
 
 need() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -200,7 +206,7 @@ fi
 
 echo "Rotating Vault secret secret/demo-app"
 kubectl -n vault exec deploy/vault -- \
-  env VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN="$VAULT_TOKEN" \
+  env VAULT_ADDR=https://127.0.0.1:8200 VAULT_CACERT=/vault/tls/ca.crt VAULT_TOKEN="$VAULT_TOKEN" \
   vault kv put secret/demo-app api_key=v2-rotated-key db_password=v2-rotated-pass
 
 if ! wait_until 45 3 secret_rotated_in_cluster; then

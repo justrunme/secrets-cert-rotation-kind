@@ -89,3 +89,7 @@ Command: `scripts/verify-audit.sh`
 ### Scope note
 
 Verified on a single-node kind cluster with Vault dev mode and internal self-signed CA; TLS probing from outside the cluster used --tls-target port-forward mappings.
+
+## v0.2.0
+
+v0.2.0 CI output is not recorded in this file yet. Record the real GitHub Actions results after that workflow has run. Do not treat the v0.1.0 numbers above as v0.2.0 evidence.

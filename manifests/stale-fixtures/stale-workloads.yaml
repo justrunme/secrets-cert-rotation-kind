@@ -59,6 +59,66 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  name: stale-projected-app
+  namespace: demo-app
+  labels:
+    app: stale-projected-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stale-projected-app
+  template:
+    metadata:
+      labels:
+        app: stale-projected-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: stale-projected-app
+          image: demo-app:local
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-c", "import time\nwhile True:\n    time.sleep(3600)"]
+          volumeMounts:
+            - name: projected-creds
+              mountPath: /secrets/api_key
+              subPath: api_key
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: projected-creds
+          projected:
+            sources:
+              - secret:
+                  name: demo-app-credentials
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
   name: stale-env-app
   namespace: demo-app
   labels:
