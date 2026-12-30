@@ -83,6 +83,7 @@ def build_status(
     cert_path: Optional[str] = None,
     secrets_dir: Optional[str] = None,
 ) -> Dict[str, object]:
+    # Read certificate and secret files from disk on every /status request.
     cert_path = cert_path or TLS_CERT_PATH
     secrets_dir = secrets_dir or SECRETS_DIR
     keys = list_secret_keys(secrets_dir)
