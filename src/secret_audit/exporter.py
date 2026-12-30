@@ -8,8 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-from secret_audit.models import ScanReport
-
+from secret_audit.models import ScanReport, severity_value
 
 ScanFn = Callable[[], ScanReport]
 
@@ -22,7 +21,7 @@ def render_metrics(report: Optional[ScanReport], last_scan_timestamp: float) -> 
     counts: Dict[Tuple[str, str, str], int] = {}
     if report is not None:
         for finding in report.findings:
-            key = (finding.rule_id, finding.severity, finding.namespace)
+            key = (finding.rule_id, severity_value(finding.severity), finding.namespace)
             counts[key] = counts.get(key, 0) + 1
         for (rule, severity, namespace), value in sorted(counts.items()):
             lines.append(
@@ -38,8 +37,8 @@ def render_metrics(report: Optional[ScanReport], last_scan_timestamp: float) -> 
                 "# TYPE k8s_secret_audit_cert_expiry_seconds gauge",
             ]
         )
-        for key, seconds in sorted(report.cert_expiry_seconds.items()):
-            namespace, secret = _split_cert_key(key)
+        for cert_key, seconds in sorted(report.cert_expiry_seconds.items()):
+            namespace, secret = _split_cert_key(cert_key)
             lines.append(
                 "k8s_secret_audit_cert_expiry_seconds{"
                 f'namespace="{_escape(namespace)}",'
@@ -148,7 +147,7 @@ def serve_exporter(
     exporter.serve_forever()
 
 
-def _make_handler(exporter: AuditExporter):
+def _make_handler(exporter: AuditExporter) -> type:
     class MetricsHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
             return

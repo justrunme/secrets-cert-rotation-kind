@@ -5,23 +5,31 @@ on:
   pull_request:
 
 jobs:
-  unit:
+  quality-and-unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install test dependencies
+      - name: Install package and development extras
+        run: python -m pip install -e ".[dev]"
+      - name: Ruff
+        run: ruff check src/ tests/
+      - name: Mypy
+        run: mypy src/
+      - name: Pytest
+        run: pytest -v
+      - name: Build wheel and reinstall
         run: |
-          python -m pip install -r requirements-dev.txt
-          python -m pip install -e .
-      - name: Run unit and manifest tests
-        run: python -m pytest tests/ -v
+          python -m build
+          python -m pip install --force-reinstall dist/*.whl
+      - name: Helm template
+        run: helm template charts/k8s-secret-audit/
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -53,7 +61,7 @@ jobs:
         run: bash scripts/setup.sh
       - name: Verify certificate renewal and secret rotation
         run: bash scripts/verify-rotation.sh
-      - name: Install k8s-secret-audit and verify stale secret detection
+      - name: Install k8s-secret-audit and verify in-cluster stale secret detection
         run: |
           python -m pip install -e .
           bash scripts/verify-audit.sh
@@ -67,3 +75,24 @@ jobs:
       - name: Clean up kind cluster
         if: always()
         run: kind delete cluster --name secrets-lab || true
+
+  publish-ghcr:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/k8s-secret-audit:latest
+            ghcr.io/${{ github.repository_owner }}/k8s-secret-audit:${{ github.sha }}

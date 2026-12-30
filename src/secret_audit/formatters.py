@@ -5,20 +5,22 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List
 
+from secret_audit import __version__
 from secret_audit.models import (
     RULE_DESCRIPTIONS,
+    RULE_SEVERITY,
     SEVERITY_ORDER,
     Finding,
     ScanReport,
+    severity_value,
 )
-
 
 SARIF_SCHEMA = (
     "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/"
     "Schemata/sarif-schema-2.1.0.json"
 )
 TOOL_NAME = "k8s-secret-audit"
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = __version__
 
 SARIF_LEVEL = {
     "critical": "error",
@@ -42,7 +44,7 @@ def format_table(report: ScanReport) -> str:
     for finding in report.findings:
         rows.append(
             [
-                finding.severity,
+                severity_value(finding.severity),
                 finding.rule_id,
                 finding.namespace,
                 finding.resource_kind,
@@ -55,7 +57,6 @@ def format_table(report: ScanReport) -> str:
     for row in rows:
         for index, cell in enumerate(row):
             widths[index] = max(widths[index], len(cell))
-    # Keep the message column readable without forcing a huge pad on empty scans.
     widths[-1] = min(widths[-1], 96)
 
     def render(row: List[str]) -> str:
@@ -72,7 +73,12 @@ def format_table(report: ScanReport) -> str:
         f"namespaces: {', '.join(report.namespaces) if report.namespaces else '-'}",
         "",
         render(list(headers)),
-        render(["-" * widths[i] if i < len(headers) - 1 else "-" * min(7, widths[i]) for i in range(len(headers))]),
+        render(
+            [
+                "-" * widths[i] if i < len(headers) - 1 else "-" * min(7, widths[i])
+                for i in range(len(headers))
+            ]
+        ),
     ]
     if rows:
         for row in rows:
@@ -81,7 +87,8 @@ def format_table(report: ScanReport) -> str:
         lines.append("(no findings)")
     counts = {level: 0 for level in SEVERITY_ORDER}
     for finding in report.findings:
-        counts[finding.severity] = counts.get(finding.severity, 0) + 1
+        key = severity_value(finding.severity)
+        counts[key] = counts.get(key, 0) + 1
     lines.extend(
         [
             "",
@@ -122,7 +129,9 @@ def format_sarif(report: ScanReport) -> str:
                     "driver": {
                         "name": TOOL_NAME,
                         "version": TOOL_VERSION,
-                        "informationUri": "https://kubernetes.io/docs/concepts/configuration/secret/",
+                        "informationUri": (
+                            "https://kubernetes.io/docs/concepts/configuration/secret/"
+                        ),
                         "rules": rules,
                     }
                 },
@@ -140,8 +149,6 @@ def format_sarif(report: ScanReport) -> str:
 
 
 def _default_severity(rule_id: str) -> str:
-    from secret_audit.models import RULE_SEVERITY
-
     return RULE_SEVERITY.get(rule_id, "medium")
 
 
@@ -149,9 +156,10 @@ def _sarif_result(finding: Finding) -> Dict[str, Any]:
     location_name = (
         f"{finding.namespace}/{finding.resource_kind}/{finding.resource_name}"
     )
+    severity = severity_value(finding.severity)
     return {
         "ruleId": finding.rule_id,
-        "level": SARIF_LEVEL.get(finding.severity, "warning"),
+        "level": SARIF_LEVEL.get(severity, "warning"),
         "message": {"text": finding.message},
         "logicalLocations": [
             {
@@ -161,7 +169,7 @@ def _sarif_result(finding: Finding) -> Dict[str, Any]:
             }
         ],
         "properties": {
-            "severity": finding.severity,
+            "severity": severity,
             "namespace": finding.namespace,
             "secret_name": finding.secret_name,
             "remediation": finding.remediation,

@@ -19,5 +19,5 @@ down:
 	-kind delete cluster --name $(CLUSTER_NAME)
 
 clean: down
-	-docker image rm demo-app:local
-	rm -rf .pytest_cache tests/__pycache__ app/__pycache__
+	-docker image rm demo-app:local stale-tls-app:local k8s-secret-audit:local
+	rm -rf .pytest_cache tests/__pycache__ app/__pycache__ dist build

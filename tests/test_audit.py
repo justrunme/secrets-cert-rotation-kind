@@ -18,6 +18,7 @@ from secret_audit.cli import exit_code_for, main
 from secret_audit.detectors import (
     detect_cert_endpoint_mismatch,
     detect_cert_expiry,
+    detect_csi_secret_mounts,
     detect_env_secret_without_reload,
     detect_subpath_secret_mounts,
     probe_tls_serial,
@@ -25,7 +26,7 @@ from secret_audit.detectors import (
 from secret_audit.exporter import AuditExporter, render_metrics
 from secret_audit.formatters import format_json, format_sarif, format_table
 from secret_audit.models import Finding, ScanReport, TlsTarget
-from secret_audit.scanner import parse_tls_target_flag
+from secret_audit.scanner import finding_event_body, parse_tls_target_flag
 
 
 def _private_key():
@@ -172,7 +173,14 @@ def test_env_secret_without_reload_positive_and_negative():
     stale["status"]["podStartTime"] = (now - timedelta(hours=1)).isoformat()
     reloaded = deployment(
         "reloaded-app",
-        env=[{"name": "API_KEY", "valueFrom": {"secretKeyRef": {"name": "demo-app-credentials", "key": "api_key"}}}],
+        env=[
+            {
+                "name": "API_KEY",
+                "valueFrom": {
+                    "secretKeyRef": {"name": "demo-app-credentials", "key": "api_key"}
+                },
+            }
+        ],
         template_annotations={"reloader.stakater.com/auto": "true"},
     )
     hashed = deployment(
@@ -181,12 +189,18 @@ def test_env_secret_without_reload_positive_and_negative():
         template_annotations={"checksum/secret": "abc123"},
     )
     findings = detect_env_secret_without_reload([stale, reloaded, hashed], [secret])
-    assert len(findings) == 1
-    finding = findings[0]
-    assert finding.rule_id == "ENV_SECRET_NO_RELOAD"
+    by_rule = {}
+    for item in findings:
+        by_rule.setdefault(item.rule_id, []).append(item)
+    assert len(by_rule["ENV_SECRET_NO_RELOAD"]) == 1
+    finding = by_rule["ENV_SECRET_NO_RELOAD"][0]
     assert finding.resource_name == "stale-env-app"
     assert finding.severity == "medium"
     assert finding.details["secret_modified_after_start"] is True
+    stale_findings = by_rule["POD_STALE_AFTER_SECRET_UPDATE"]
+    assert len(stale_findings) == 1
+    assert stale_findings[0].resource_name == "stale-env-app"
+    assert stale_findings[0].severity == "high"
 
 
 def test_cert_expiry_flags_soon_and_skips_healthy():
@@ -337,7 +351,10 @@ def test_sarif_v210_structure():
     rule_ids = {rule["id"] for rule in driver["rules"]}
     assert rule_ids == {
         "SUBPATH_SECRET_MOUNT",
+        "PROJECTED_SECRET_SUBPATH",
         "ENV_SECRET_NO_RELOAD",
+        "POD_STALE_AFTER_SECRET_UPDATE",
+        "CSI_SECRET_NO_AUTOROTATION",
         "CERT_ENDPOINT_MISMATCH",
         "CERT_EXPIRING_SOON",
     }
@@ -419,6 +436,195 @@ def test_parse_tls_target_flag():
     assert parsed["secret_name"] == "demo-app-tls"
     assert parsed["host"] == "127.0.0.1"
     assert parsed["probe_port"] == 18444
+
+
+def test_projected_subpath_secret_mount():
+    projected_bad = deployment(
+        "stale-projected-app",
+        volumes=[
+            {
+                "name": "projected-creds",
+                "projected": {
+                    "sources": [{"secret": {"name": "demo-app-credentials"}}],
+                },
+            }
+        ],
+        mounts=[
+            {
+                "name": "projected-creds",
+                "mountPath": "/secrets/api_key",
+                "subPath": "api_key",
+            }
+        ],
+    )
+    projected_good = deployment(
+        "projected-dir-app",
+        volumes=[
+            {
+                "name": "projected-creds",
+                "projected": {
+                    "sources": [{"secret": {"name": "demo-app-credentials"}}],
+                },
+            }
+        ],
+        mounts=[{"name": "projected-creds", "mountPath": "/secrets"}],
+    )
+    findings = detect_subpath_secret_mounts([projected_bad, projected_good])
+    assert len(findings) == 1
+    assert findings[0].rule_id == "PROJECTED_SECRET_SUBPATH"
+    assert findings[0].resource_name == "stale-projected-app"
+    assert findings[0].severity == "high"
+
+
+def test_csi_secret_mount_autorotation():
+    bare = deployment(
+        "csi-app",
+        volumes=[
+            {
+                "name": "csi-secrets",
+                "csi": {
+                    "driver": "secrets-store.csi.k8s.io",
+                    "readOnly": True,
+                    "volumeAttributes": {"secretProviderClass": "vault-sync"},
+                },
+            }
+        ],
+        mounts=[{"name": "csi-secrets", "mountPath": "/mnt/secrets"}],
+    )
+    confirmed = deployment(
+        "csi-rotated",
+        volumes=[
+            {
+                "name": "csi-secrets",
+                "csi": {
+                    "driver": "secrets-store.csi.k8s.io",
+                    "volumeAttributes": {"secretProviderClass": "vault-sync"},
+                },
+            }
+        ],
+        mounts=[{"name": "csi-secrets", "mountPath": "/mnt/secrets"}],
+        template_annotations={"secrets-store.csi.k8s.io/autorotation": "true"},
+    )
+    reloaded = deployment(
+        "csi-reloaded",
+        volumes=[
+            {
+                "name": "csi-secrets",
+                "csi": {"driver": "secrets-store.csi.k8s.io"},
+            }
+        ],
+        mounts=[{"name": "csi-secrets", "mountPath": "/mnt/secrets"}],
+        template_annotations={"reloader.stakater.com/auto": "true"},
+    )
+    findings = detect_csi_secret_mounts([bare, confirmed, reloaded])
+    assert len(findings) == 1
+    assert findings[0].rule_id == "CSI_SECRET_NO_AUTOROTATION"
+    assert findings[0].resource_name == "csi-app"
+    assert findings[0].severity == "medium"
+
+
+def test_pod_stale_after_secret_update_from_annotation():
+    now = datetime.now(timezone.utc)
+    secret = {
+        "kind": "Secret",
+        "metadata": {
+            "name": "demo-app-credentials",
+            "namespace": "demo-app",
+            "annotations": {
+                "secret-audit/updated-at": (now - timedelta(minutes=1)).isoformat()
+            },
+            "creationTimestamp": (now - timedelta(hours=3)).isoformat(),
+            "resourceVersion": "42",
+        },
+    }
+    stale = deployment(
+        "stale-subpath-app",
+        volumes=[{"name": "credentials", "secret": {"secretName": "demo-app-credentials"}}],
+        mounts=[
+            {
+                "name": "credentials",
+                "mountPath": "/secrets/api_key",
+                "subPath": "api_key",
+            }
+        ],
+    )
+    stale["status"]["podStartTime"] = (now - timedelta(hours=1)).isoformat()
+    current = deployment(
+        "fresh-subpath-app",
+        volumes=[{"name": "credentials", "secret": {"secretName": "demo-app-credentials"}}],
+        mounts=[
+            {
+                "name": "credentials",
+                "mountPath": "/secrets/api_key",
+                "subPath": "api_key",
+            }
+        ],
+    )
+    current["status"]["podStartTime"] = now.isoformat()
+    findings = detect_env_secret_without_reload([stale, current], [secret])
+    stale_findings = [
+        item for item in findings if item.rule_id == "POD_STALE_AFTER_SECRET_UPDATE"
+    ]
+    assert len(stale_findings) == 1
+    assert stale_findings[0].resource_name == "stale-subpath-app"
+    assert stale_findings[0].details["secret_resource_version"] == "42"
+
+
+def test_wave_and_helm_reloader_annotations():
+    secret = {
+        "kind": "Secret",
+        "metadata": {
+            "name": "demo-app-credentials",
+            "namespace": "demo-app",
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+        },
+    }
+    wave = deployment(
+        "wave-app",
+        env_from=[{"secretRef": {"name": "demo-app-credentials"}}],
+        template_annotations={"wave.pusher.com/update-on-config-change": "true"},
+    )
+    helm_secret = deployment(
+        "helm-secret-app",
+        env_from=[{"secretRef": {"name": "demo-app-credentials"}}],
+        template_annotations={"checksum/secret": "abc"},
+    )
+    helm_config = deployment(
+        "helm-config-app",
+        env=[
+            {
+                "name": "API_KEY",
+                "valueFrom": {
+                    "secretKeyRef": {"name": "demo-app-credentials", "key": "api_key"}
+                },
+            }
+        ],
+        template_annotations={"checksum/config": "def"},
+    )
+    findings = detect_env_secret_without_reload(
+        [wave, helm_secret, helm_config], [secret]
+    )
+    assert [item for item in findings if item.rule_id == "ENV_SECRET_NO_RELOAD"] == []
+
+
+def test_event_emission_body_for_high_finding():
+    finding = Finding(
+        rule_id="SUBPATH_SECRET_MOUNT",
+        severity="high",
+        namespace="demo-app",
+        resource_kind="Deployment",
+        resource_name="stale-subpath-app",
+        secret_name="demo-app-credentials",
+        message="subPath mount detected",
+        remediation="mount as a directory",
+    )
+    body = finding_event_body(finding)
+    assert body["type"] == "Warning"
+    assert body["reason"] == "SUBPATH_SECRET_MOUNT"
+    assert body["involvedObject"]["kind"] == "Deployment"
+    assert body["involvedObject"]["apiVersion"] == "apps/v1"
+    assert body["involvedObject"]["name"] == "stale-subpath-app"
+    assert body["source"]["component"] == "k8s-secret-audit"
 
 
 def _http_get(port: int, path: str) -> str:

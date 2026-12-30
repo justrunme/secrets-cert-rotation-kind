@@ -10,8 +10,7 @@ from typing import Optional, Sequence
 from secret_audit.exporter import serve_exporter
 from secret_audit.formatters import format_json, format_sarif, format_table
 from secret_audit.models import SEVERITY_ORDER, ScanReport, severity_at_least
-from secret_audit.scanner import parse_tls_target_flag, scan_cluster
-
+from secret_audit.scanner import parse_tls_target_flag, running_in_cluster, scan_cluster
 
 FORMATTERS = {
     "table": format_table,
@@ -37,6 +36,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--kubeconfig", help="Path to a kubeconfig file.")
     parser.add_argument(
+        "--in-cluster",
+        action="store_true",
+        help=(
+            "Use in-cluster service account credentials. Auto-detected when "
+            "KUBERNETES_SERVICE_HOST is set."
+        ),
+    )
+    parser.add_argument(
         "--expiry-warn-days",
         type=int,
         default=14,
@@ -56,6 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-tls-probe",
         action="store_true",
         help="Skip live TLS handshakes against Services.",
+    )
+    parser.add_argument(
+        "--emit-events",
+        action="store_true",
+        help="Emit Warning Kubernetes Events for critical and high findings.",
     )
     parser.add_argument(
         "--format",
@@ -97,13 +109,20 @@ def build_parser() -> argparse.ArgumentParser:
 def run_scan(args: argparse.Namespace) -> ScanReport:
     for item in args.tls_target:
         parse_tls_target_flag(item)
+    in_cluster: Optional[bool]
+    if args.in_cluster or running_in_cluster():
+        in_cluster = True
+    else:
+        in_cluster = None
     return scan_cluster(
         namespace=args.namespace,
         all_namespaces=args.all_namespaces,
         kubeconfig=args.kubeconfig,
+        in_cluster=in_cluster,
         expiry_warn_days=args.expiry_warn_days,
         tls_targets=args.tls_target,
         skip_tls_probe=args.skip_tls_probe,
+        emit_events=args.emit_events,
     )
 
 
@@ -131,6 +150,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.serve:
+
         def scan_fn() -> ScanReport:
             return run_scan(args)
 

@@ -8,89 +8,87 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from cryptography import x509
+
 from secret_audit.models import (
     RULE_CERT_ENDPOINT_MISMATCH,
     RULE_CERT_EXPIRING_SOON,
+    RULE_CSI_SECRET_NO_AUTOROTATION,
     RULE_ENV_SECRET_NO_RELOAD,
+    RULE_POD_STALE_AFTER_SECRET_UPDATE,
+    RULE_PROJECTED_SECRET_SUBPATH,
     RULE_SUBPATH_SECRET_MOUNT,
     Finding,
-    TlsTarget,
+    Severity,
+    TLSTarget,
 )
 from secret_audit.objects import (
-    as_list,
+    CSI_SECRETS_STORE_DRIVER,
+    SecretView,
+    VolumeView,
+    WorkloadView,
     decode_secret_value,
+    extract_secret,
+    extract_workload,
     first_pem_certificate,
-    is_tls_secret,
-    iter_containers,
-    lookup,
+    index_secrets,
     merged_annotations,
-    metadata_annotations,
-    metadata_name,
-    metadata_namespace,
-    parse_time,
-    pod_spec_from_workload,
-    pod_template_annotations,
-    resource_kind,
-    secret_data_map,
     serial_hex,
 )
 
-
-ProbeFn = Callable[[TlsTarget], str]
+ProbeFn = Callable[[TLSTarget], str]
 CertExpirySeconds = Dict[str, float]
+
+RELOADER_AUTO = "reloader.stakater.com/auto"
+RELOADER_SECRET = "secret.reloader.stakater.com/reload"
+RELOADER_CONFIGMAP = "configmap.reloader.stakater.com/reload"
+WAVE_RELOAD = "wave.pusher.com/update-on-config-change"
+HELM_CHECKSUM_SECRET = "checksum/secret"
+HELM_CHECKSUM_CONFIG = "checksum/config"
+CSI_AUTOROTATION = "secrets-store.csi.k8s.io/autorotation"
 
 
 def detect_subpath_secret_mounts(workloads: Sequence[Any]) -> List[Finding]:
     findings: List[Finding] = []
-    for workload in workloads:
-        pod_spec = pod_spec_from_workload(workload)
-        if pod_spec is None:
+    for raw in workloads:
+        workload = extract_workload(raw)
+        if workload.pod_spec is None:
             continue
-        secret_volumes = _secret_volumes(pod_spec)
-        if not secret_volumes:
-            continue
-        namespace = metadata_namespace(workload)
-        kind = resource_kind(workload)
-        name = metadata_name(workload)
-        for container in iter_containers(pod_spec):
-            container_name = str(lookup(container, "name") or "")
-            for mount in as_list(lookup(container, "volumeMounts")):
-                volume_name = lookup(mount, "name")
-                if volume_name not in secret_volumes:
+        volumes = {volume.name: volume for volume in workload.pod_spec.volumes}
+        for container in workload.pod_spec.containers:
+            for mount in container.volume_mounts:
+                if not mount.sub_path and not mount.sub_path_expr:
                     continue
-                sub_path = lookup(mount, "subPath")
-                sub_path_expr = lookup(mount, "subPathExpr")
-                if not sub_path and not sub_path_expr:
+                volume = volumes.get(mount.name)
+                if volume is None:
                     continue
-                secret_name = secret_volumes[volume_name]
-                mount_path = lookup(mount, "mountPath") or ""
-                findings.append(
-                    Finding(
-                        rule_id=RULE_SUBPATH_SECRET_MOUNT,
-                        severity="high",
-                        namespace=namespace,
-                        resource_kind=kind,
-                        resource_name=name,
-                        secret_name=secret_name,
-                        message=(
-                            f"{kind} {namespace}/{name} mounts Secret {secret_name} "
-                            f"at {mount_path} with subPath. kubelet does not refresh "
-                            "subPath mounts after Secret rotation."
-                        ),
-                        remediation=(
-                            "Mount the Secret as a directory volume and read keys as "
-                            "files, or restart the workload after rotation. Avoid "
-                            "subPath and subPathExpr for Secret volumes."
-                        ),
-                        details={
-                            "container": container_name,
-                            "volume": volume_name,
-                            "mount_path": mount_path,
-                            "sub_path": sub_path,
-                            "sub_path_expr": sub_path_expr,
-                        },
+                if volume.secret_name:
+                    findings.append(
+                        _subpath_finding(
+                            workload,
+                            rule_id=RULE_SUBPATH_SECRET_MOUNT,
+                            secret_name=volume.secret_name,
+                            container_name=container.name,
+                            volume=volume,
+                            mount_path=mount.mount_path,
+                            sub_path=mount.sub_path,
+                            sub_path_expr=mount.sub_path_expr,
+                            projected=False,
+                        )
                     )
-                )
+                elif volume.projected_secret_names:
+                    findings.append(
+                        _subpath_finding(
+                            workload,
+                            rule_id=RULE_PROJECTED_SECRET_SUBPATH,
+                            secret_name=volume.projected_secret_names[0],
+                            container_name=container.name,
+                            volume=volume,
+                            mount_path=mount.mount_path,
+                            sub_path=mount.sub_path,
+                            sub_path_expr=mount.sub_path_expr,
+                            projected=True,
+                        )
+                    )
     return findings
 
 
@@ -98,68 +96,79 @@ def detect_env_secret_without_reload(
     workloads: Sequence[Any],
     secrets: Sequence[Any],
 ) -> List[Finding]:
-    secret_index = _index_secrets(secrets)
+    secret_index = index_secrets(secrets)
     findings: List[Finding] = []
-    for workload in workloads:
-        pod_spec = pod_spec_from_workload(workload)
-        if pod_spec is None:
+    for raw in workloads:
+        workload = extract_workload(raw)
+        if workload.pod_spec is None:
             continue
-        consumed = _env_secret_names(pod_spec)
-        if not consumed:
+        env_secrets = _env_secret_names(workload)
+        subpath_secrets = _subpath_secret_names(workload)
+        annotations = merged_annotations(
+            workload.meta.annotations,
+            workload.pod_template_annotations,
+        )
+        has_reload = has_reload_annotation(annotations)
+        if not has_reload:
+            for secret_name in env_secrets:
+                secret = secret_index.get((workload.meta.namespace, secret_name))
+                findings.append(
+                    _env_reload_finding(workload, secret_name, secret)
+                )
+        consumed = _unique(list(env_secrets) + list(subpath_secrets))
+        for secret_name in consumed:
+            secret = secret_index.get((workload.meta.namespace, secret_name))
+            stale = _stale_finding(workload, secret_name, secret)
+            if stale is not None:
+                findings.append(stale)
+    return findings
+
+
+def detect_csi_secret_mounts(workloads: Sequence[Any]) -> List[Finding]:
+    findings: List[Finding] = []
+    for raw in workloads:
+        workload = extract_workload(raw)
+        if workload.pod_spec is None:
             continue
         annotations = merged_annotations(
-            metadata_annotations(workload),
-            pod_template_annotations(workload),
+            workload.meta.annotations,
+            workload.pod_template_annotations,
         )
-        if _has_reload_annotation(annotations):
+        if _csi_rotation_confirmed(annotations):
             continue
-        namespace = metadata_namespace(workload)
-        kind = resource_kind(workload)
-        name = metadata_name(workload)
-        start_time = _workload_start_time(workload)
-        for secret_name in consumed:
-            secret = secret_index.get((namespace, secret_name))
-            modified_after_start = None
-            secret_modified = _secret_modified_at(secret) if secret is not None else None
-            if start_time is not None and secret_modified is not None:
-                modified_after_start = secret_modified > start_time
-            stale_note = ""
-            if modified_after_start is True:
-                stale_note = (
-                    " The Secret was modified after the workload started, so the "
-                    "process environment is likely stale."
-                )
-            elif modified_after_start is False:
-                stale_note = (
-                    " Timestamps do not show a Secret update after start. A later "
-                    "rotation will still leave environment variables unchanged."
-                )
+        mounted = {
+            mount.name
+            for container in workload.pod_spec.containers
+            for mount in container.volume_mounts
+        }
+        for volume in workload.pod_spec.volumes:
+            if volume.csi_driver != CSI_SECRETS_STORE_DRIVER:
+                continue
+            if volume.name not in mounted:
+                continue
+            provider = volume.csi_attributes.get("secretProviderClass", "")
             findings.append(
                 Finding(
-                    rule_id=RULE_ENV_SECRET_NO_RELOAD,
-                    severity="medium",
-                    namespace=namespace,
-                    resource_kind=kind,
-                    resource_name=name,
-                    secret_name=secret_name,
+                    rule_id=RULE_CSI_SECRET_NO_AUTOROTATION,
+                    severity=Severity.MEDIUM,
+                    namespace=workload.meta.namespace,
+                    resource_kind=workload.kind,
+                    resource_name=workload.meta.name,
+                    secret_name=provider or volume.name,
                     message=(
-                        f"{kind} {namespace}/{name} reads Secret {secret_name} "
-                        "through environment variables and has no reloader "
-                        f"annotation.{stale_note}"
+                        f"{workload.kind} {workload.meta.namespace}/{workload.meta.name} "
+                        f"mounts Secrets Store CSI volume {volume.name} without "
+                        "autorotation confirmation."
                     ),
                     remediation=(
-                        "Add reloader.stakater.com/auto=true or "
-                        "secret.reloader.stakater.com/reload, or stamp a Secret "
-                        "content hash annotation on the pod template so a rotation "
-                        "rolls the workload. Prefer mounted files when the process "
-                        "can reread them."
+                        "Enable Secrets Store CSI Driver rotation and set "
+                        "secrets-store.csi.k8s.io/autorotation=true on the workload, "
+                        "or add a reloader annotation so pods restart after rotation."
                     ),
                     details={
-                        "secret_modified_after_start": modified_after_start,
-                        "pod_start_time": start_time.isoformat() if start_time else None,
-                        "secret_modified_time": (
-                            secret_modified.isoformat() if secret_modified else None
-                        ),
+                        "volume": volume.name,
+                        "driver": volume.csi_driver,
+                        "secret_provider_class": provider,
                     },
                 )
             )
@@ -179,43 +188,39 @@ def detect_cert_expiry(
     warn_delta = timedelta(days=warn_days)
     high_delta = timedelta(days=7)
 
-    for secret in secrets:
-        if not is_tls_secret(secret):
+    for raw in secrets:
+        secret = extract_secret(raw)
+        if not secret.is_tls:
             continue
-        namespace = metadata_namespace(secret)
-        name = metadata_name(secret)
-        parsed = _parse_tls_secret(secret)
+        parsed = parse_tls_secret_view(secret)
         if parsed is None:
             continue
         serial, not_after = parsed
         remaining_seconds = (not_after - current).total_seconds()
-        remaining[f"{namespace}/{name}"] = remaining_seconds
+        remaining[f"{secret.meta.namespace}/{secret.meta.name}"] = remaining_seconds
         remaining_delta = not_after - current
         if remaining_delta > warn_delta:
             continue
-        if remaining_delta <= high_delta:
-            severity = "high"
-        else:
-            severity = "medium"
+        severity = Severity.HIGH if remaining_delta <= high_delta else Severity.MEDIUM
         if remaining_seconds < 0:
             message = (
-                f"TLS Secret {namespace}/{name} serial {serial} expired at "
-                f"{not_after.isoformat()}."
+                f"TLS Secret {secret.meta.namespace}/{secret.meta.name} serial {serial} "
+                f"expired at {not_after.isoformat()}."
             )
         else:
             days_left = remaining_seconds / 86400.0
             message = (
-                f"TLS Secret {namespace}/{name} serial {serial} expires at "
-                f"{not_after.isoformat()} ({days_left:.1f} days remaining)."
+                f"TLS Secret {secret.meta.namespace}/{secret.meta.name} serial {serial} "
+                f"expires at {not_after.isoformat()} ({days_left:.1f} days remaining)."
             )
         findings.append(
             Finding(
                 rule_id=RULE_CERT_EXPIRING_SOON,
                 severity=severity,
-                namespace=namespace,
+                namespace=secret.meta.namespace,
                 resource_kind="Secret",
-                resource_name=name,
-                secret_name=name,
+                resource_name=secret.meta.name,
+                secret_name=secret.meta.name,
                 message=message,
                 remediation=(
                     "Renew the certificate with cert-manager or the issuing CA, "
@@ -233,7 +238,7 @@ def detect_cert_expiry(
 
 
 def detect_cert_endpoint_mismatch(
-    tls_targets: Sequence[Union[TlsTarget, Mapping[str, Any], Sequence[Any]]],
+    tls_targets: Sequence[Union[TLSTarget, Mapping[str, Any], Sequence[Any]]],
     probe_fn: Optional[ProbeFn] = None,
 ) -> List[Finding]:
     probe = probe_fn or probe_tls_serial
@@ -247,7 +252,7 @@ def detect_cert_endpoint_mismatch(
             findings.append(
                 Finding(
                     rule_id=RULE_CERT_ENDPOINT_MISMATCH,
-                    severity="critical",
+                    severity=Severity.CRITICAL,
                     namespace=target.namespace,
                     resource_kind="Service",
                     resource_name=target.service_name,
@@ -257,8 +262,9 @@ def detect_cert_endpoint_mismatch(
                         f"{target.port} failed: {exc}"
                     ),
                     remediation=(
-                        "Confirm the Service is reachable, the process is serving "
-                        "TLS, and --tls-target points at a live host and port."
+                        "Confirm the Service is reachable from the scanner, the "
+                        "process is serving TLS, and --tls-target points at a live "
+                        "host and port when running outside the cluster."
                     ),
                     details={
                         "expected_serial": expected,
@@ -276,7 +282,7 @@ def detect_cert_endpoint_mismatch(
         findings.append(
             Finding(
                 rule_id=RULE_CERT_ENDPOINT_MISMATCH,
-                severity="critical",
+                severity=Severity.CRITICAL,
                 namespace=target.namespace,
                 resource_kind="Service",
                 resource_name=target.service_name,
@@ -302,7 +308,7 @@ def detect_cert_endpoint_mismatch(
     return findings
 
 
-def probe_tls_serial(target: TlsTarget, timeout: float = 5.0) -> str:
+def probe_tls_serial(target: TLSTarget, timeout: float = 5.0) -> str:
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
@@ -323,13 +329,24 @@ def parse_certificate_serial_and_expiry(pem_or_der: bytes) -> Tuple[str, datetim
     return serial_hex(cert.serial_number), not_after
 
 
+def parse_tls_secret_view(secret: SecretView) -> Optional[Tuple[str, datetime]]:
+    raw = decode_secret_value(secret.data.get("tls.crt"))
+    if not raw:
+        return None
+    try:
+        pem = first_pem_certificate(raw) if b"-----BEGIN" in raw else raw
+        return parse_certificate_serial_and_expiry(pem)
+    except (ValueError, TypeError):
+        return None
+
+
 def coerce_tls_target(
-    raw: Union[TlsTarget, Mapping[str, Any], Sequence[Any]],
-) -> TlsTarget:
-    if isinstance(raw, TlsTarget):
+    raw: Union[TLSTarget, Mapping[str, Any], Sequence[Any]],
+) -> TLSTarget:
+    if isinstance(raw, TLSTarget):
         return raw
     if isinstance(raw, Mapping):
-        return TlsTarget(
+        return TLSTarget(
             namespace=str(raw["namespace"]),
             service_name=str(raw.get("service_name") or raw.get("service")),
             port=int(raw["port"]),
@@ -341,7 +358,7 @@ def coerce_tls_target(
     values = list(raw)
     host = values[5] if len(values) > 5 else None
     probe_port = int(values[6]) if len(values) > 6 and values[6] is not None else None
-    return TlsTarget(
+    return TLSTarget(
         namespace=str(values[0]),
         service_name=str(values[1]),
         port=int(values[2]),
@@ -352,56 +369,20 @@ def coerce_tls_target(
     )
 
 
-def _secret_volumes(pod_spec: Any) -> Dict[str, str]:
-    volumes: Dict[str, str] = {}
-    for volume in as_list(lookup(pod_spec, "volumes")):
-        secret = lookup(volume, "secret")
-        if secret is None:
-            projected = lookup(volume, "projected")
-            if projected is None:
-                continue
-            for source in as_list(lookup(projected, "sources")):
-                projected_secret = lookup(source, "secret")
-                secret_name = lookup(projected_secret, "name") if projected_secret else None
-                if secret_name:
-                    volumes[str(lookup(volume, "name"))] = str(secret_name)
-            continue
-        secret_name = lookup(secret, "secretName")
-        volume_name = lookup(volume, "name")
-        if secret_name and volume_name:
-            volumes[str(volume_name)] = str(secret_name)
-    return volumes
-
-
-def _env_secret_names(pod_spec: Any) -> List[str]:
-    names: List[str] = []
-    seen = set()
-    for container in iter_containers(pod_spec):
-        for env in as_list(lookup(container, "env")):
-            value_from = lookup(env, "valueFrom")
-            secret_ref = lookup(value_from, "secretKeyRef") if value_from is not None else None
-            secret_name = lookup(secret_ref, "name") if secret_ref is not None else None
-            if secret_name and secret_name not in seen:
-                seen.add(secret_name)
-                names.append(str(secret_name))
-        for env_from in as_list(lookup(container, "envFrom")):
-            secret_ref = lookup(env_from, "secretRef")
-            secret_name = lookup(secret_ref, "name") if secret_ref is not None else None
-            if secret_name and secret_name not in seen:
-                seen.add(secret_name)
-                names.append(str(secret_name))
-    return names
-
-
-def _has_reload_annotation(annotations: Mapping[str, str]) -> bool:
+def has_reload_annotation(annotations: Mapping[str, str]) -> bool:
     if not annotations:
         return False
-    auto = annotations.get("reloader.stakater.com/auto")
+    auto = annotations.get(RELOADER_AUTO)
     if auto is not None and str(auto).strip().lower() in {"true", "yes", "1"}:
         return True
-    if annotations.get("secret.reloader.stakater.com/reload"):
+    if annotations.get(RELOADER_SECRET):
         return True
-    if annotations.get("configmap.reloader.stakater.com/reload"):
+    if annotations.get(RELOADER_CONFIGMAP):
+        return True
+    wave = annotations.get(WAVE_RELOAD)
+    if wave is not None and str(wave).strip().lower() in {"true", "yes", "1"}:
+        return True
+    if annotations.get(HELM_CHECKSUM_SECRET) or annotations.get(HELM_CHECKSUM_CONFIG):
         return True
     for key in annotations:
         lowered = key.lower()
@@ -414,47 +395,184 @@ def _has_reload_annotation(annotations: Mapping[str, str]) -> bool:
     return False
 
 
-def _index_secrets(secrets: Sequence[Any]) -> Dict[Tuple[str, str], Any]:
-    index: Dict[Tuple[str, str], Any] = {}
-    for secret in secrets:
-        index[(metadata_namespace(secret), metadata_name(secret))] = secret
-    return index
+def _csi_rotation_confirmed(annotations: Mapping[str, str]) -> bool:
+    auto = annotations.get(CSI_AUTOROTATION)
+    if auto is not None and str(auto).strip().lower() in {"true", "yes", "1"}:
+        return True
+    return has_reload_annotation(annotations)
 
 
-def _workload_start_time(workload: Any) -> Optional[datetime]:
-    injected = lookup(workload, "status", "podStartTime")
-    parsed = parse_time(injected)
-    if parsed is not None:
-        return parsed
-    return parse_time(lookup(workload, "status", "startTime"))
-
-
-def _secret_modified_at(secret: Any) -> Optional[datetime]:
-    times: List[datetime] = []
-    managed = as_list(
-        lookup(secret, "metadata", "managedFields")
+def _subpath_finding(
+    workload: WorkloadView,
+    rule_id: str,
+    secret_name: str,
+    container_name: str,
+    volume: VolumeView,
+    mount_path: str,
+    sub_path: Optional[str],
+    sub_path_expr: Optional[str],
+    projected: bool,
+) -> Finding:
+    kind_label = "projected Secret volume" if projected else "Secret"
+    return Finding(
+        rule_id=rule_id,
+        severity=Severity.HIGH,
+        namespace=workload.meta.namespace,
+        resource_kind=workload.kind,
+        resource_name=workload.meta.name,
+        secret_name=secret_name,
+        message=(
+            f"{workload.kind} {workload.meta.namespace}/{workload.meta.name} mounts "
+            f"{kind_label} {secret_name} at {mount_path} with subPath. kubelet does "
+            "not refresh subPath mounts after Secret rotation."
+        ),
+        remediation=(
+            "Mount the Secret as a directory volume and read keys as files, or "
+            "restart the workload after rotation. Avoid subPath and subPathExpr "
+            "for Secret volumes."
+        ),
+        details={
+            "container": container_name,
+            "volume": volume.name,
+            "mount_path": mount_path,
+            "sub_path": sub_path,
+            "sub_path_expr": sub_path_expr,
+            "projected": projected,
+            "projected_secret_names": list(volume.projected_secret_names),
+        },
     )
-    for entry in managed:
-        parsed = parse_time(lookup(entry, "time"))
-        if parsed is not None:
-            times.append(parsed)
-    if times:
-        return max(times)
-    return parse_time(
-        lookup(secret, "metadata", "creationTimestamp")
+
+
+def _env_reload_finding(
+    workload: WorkloadView,
+    secret_name: str,
+    secret: Optional[SecretView],
+) -> Finding:
+    start_time = workload.start_time
+    secret_modified = secret.updated_at if secret is not None else None
+    modified_after_start = None
+    if start_time is not None and secret_modified is not None:
+        modified_after_start = secret_modified > start_time
+    stale_note = ""
+    if modified_after_start is True:
+        stale_note = (
+            " The Secret was modified after the workload started, so the "
+            "process environment is likely stale."
+        )
+    elif modified_after_start is False:
+        stale_note = (
+            " Timestamps do not show a Secret update after start. A later "
+            "rotation will still leave environment variables unchanged."
+        )
+    return Finding(
+        rule_id=RULE_ENV_SECRET_NO_RELOAD,
+        severity=Severity.MEDIUM,
+        namespace=workload.meta.namespace,
+        resource_kind=workload.kind,
+        resource_name=workload.meta.name,
+        secret_name=secret_name,
+        message=(
+            f"{workload.kind} {workload.meta.namespace}/{workload.meta.name} reads "
+            f"Secret {secret_name} through environment variables and has no "
+            f"reloader annotation.{stale_note}"
+        ),
+        remediation=(
+            "Add reloader.stakater.com/auto=true, "
+            "secret.reloader.stakater.com/reload, "
+            "wave.pusher.com/update-on-config-change=true, or stamp a Helm "
+            "checksum annotation such as checksum/secret on the pod template. "
+            "Prefer mounted files when the process can reread them."
+        ),
+        details={
+            "secret_modified_after_start": modified_after_start,
+            "pod_start_time": start_time.isoformat() if start_time else None,
+            "secret_modified_time": (
+                secret_modified.isoformat() if secret_modified else None
+            ),
+        },
     )
 
 
-def _parse_tls_secret(secret: Any) -> Optional[Tuple[str, datetime]]:
-    data = secret_data_map(secret)
-    raw = decode_secret_value(data.get("tls.crt"))
-    if not raw:
+def _stale_finding(
+    workload: WorkloadView,
+    secret_name: str,
+    secret: Optional[SecretView],
+) -> Optional[Finding]:
+    if secret is None or workload.start_time is None or secret.updated_at is None:
         return None
-    try:
-        pem = first_pem_certificate(raw) if b"-----BEGIN" in raw else raw
-        return parse_certificate_serial_and_expiry(pem)
-    except (ValueError, TypeError):
+    if not (workload.start_time < secret.updated_at):
         return None
+    return Finding(
+        rule_id=RULE_POD_STALE_AFTER_SECRET_UPDATE,
+        severity=Severity.HIGH,
+        namespace=workload.meta.namespace,
+        resource_kind=workload.kind,
+        resource_name=workload.meta.name,
+        secret_name=secret_name,
+        message=(
+            f"{workload.kind} {workload.meta.namespace}/{workload.meta.name} started "
+            f"at {workload.start_time.isoformat()} before Secret {secret_name} was "
+            f"updated at {secret.updated_at.isoformat()}."
+        ),
+        remediation=(
+            "Restart the workload after Secret rotation, or use a reloader so "
+            "pods start after the new Secret is written. Avoid env, envFrom, "
+            "and subPath mounts for values that rotate."
+        ),
+        details={
+            "pod_start_time": workload.start_time.isoformat(),
+            "secret_updated_at": secret.updated_at.isoformat(),
+            "secret_resource_version": secret.meta.resource_version,
+        },
+    )
+
+
+def _env_secret_names(workload: WorkloadView) -> List[str]:
+    if workload.pod_spec is None:
+        return []
+    names: List[str] = []
+    seen = set()
+    for container in workload.pod_spec.containers:
+        for secret_name in container.env_secret_names:
+            if secret_name not in seen:
+                seen.add(secret_name)
+                names.append(secret_name)
+    return names
+
+
+def _subpath_secret_names(workload: WorkloadView) -> List[str]:
+    if workload.pod_spec is None:
+        return []
+    volumes = {volume.name: volume for volume in workload.pod_spec.volumes}
+    names: List[str] = []
+    seen = set()
+    for container in workload.pod_spec.containers:
+        for mount in container.volume_mounts:
+            if not mount.sub_path and not mount.sub_path_expr:
+                continue
+            volume = volumes.get(mount.name)
+            if volume is None:
+                continue
+            candidates = []
+            if volume.secret_name:
+                candidates.append(volume.secret_name)
+            candidates.extend(volume.projected_secret_names)
+            for secret_name in candidates:
+                if secret_name not in seen:
+                    seen.add(secret_name)
+                    names.append(secret_name)
+    return names
+
+
+def _unique(values: Sequence[str]) -> List[str]:
+    seen = set()
+    ordered: List[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        ordered.append(value)
+    return ordered
 
 
 def _load_certificate(pem_or_der: bytes) -> x509.Certificate:
