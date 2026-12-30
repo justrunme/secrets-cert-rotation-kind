@@ -1,12 +1,19 @@
 # Evidence
 
-Pending CI verification run
+This file records GitHub Actions CI results from 2026-12-30.
 
-This file records command output from the CI workflow. Replace each section with the real logs after CI finishes.
+## Run details
+
+- Date: 2026-12-30
+- Environment: GitHub Actions ubuntu-latest, kind single-node Kubernetes cluster, cert-manager, HashiCorp Vault 1.17 (dev mode), External Secrets Operator
+- CI run URL: https://github.com/justrunme/secrets-cert-rotation-kind/actions/runs/52791918768
+
+## Jobs
+
+- unit: success (11 passed in 1.38s)
+- e2e: success
 
 ## Unit and manifest tests
-
-Pending CI verification run
 
 Command:
 
@@ -17,12 +24,12 @@ python -m pytest tests/ -q
 Output:
 
 ```
-Pending CI verification run
+11 passed in 1.38s
 ```
 
 ## Kind cluster setup
 
-Pending CI verification run
+The e2e job status was success. Setup command output was not included in the verified log excerpt.
 
 Command:
 
@@ -30,15 +37,7 @@ Command:
 bash scripts/setup.sh
 ```
 
-Output:
-
-```
-Pending CI verification run
-```
-
 ## Rotation verification
-
-Pending CI verification run
 
 Command:
 
@@ -49,5 +48,14 @@ bash scripts/verify-rotation.sh
 Output:
 
 ```
-Pending CI verification run
+initial_serial=serial=539F8B52DCA7AE15BB7C1309377A5D8B7CD7C9EE
+renewed_serial=serial=61CC29602753B617D85F4CB64DCD81EE88E7C838
+secret_hash_old=d18fff6d7ded797b25221b98072896ccba2c80b959edda8f654a65d33d142120
+secret_hash_new=aa709dc179726fa228a8401323e68dc1bd39159726c3260877c5ff412ed58bc0
+certificate serial: serial=539F8B52DCA7AE15BB7C1309377A5D8B7CD7C9EE -> serial=61CC29602753B617D85F4CB64DCD81EE88E7C838
+secret fingerprint: 6a2c7e33fe7e2f53997ccb964e965a5f281e144f8b0b27b4f46cb07ab64aec7e -> 445e25886842d10f2d3e3f4126f8ccd36f0c09bdfc62ab06dc3fc143498b4fe6
 ```
+
+## Scope
+
+Vault runs in dev mode with a lab token and cert-manager uses an internal self-signed CA. Production deployments require HA Vault with Kubernetes auth and an external PKI or ACME issuer.
