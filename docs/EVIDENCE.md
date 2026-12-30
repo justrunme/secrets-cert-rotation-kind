@@ -90,6 +90,31 @@ Command: `scripts/verify-audit.sh`
 
 Verified on a single-node kind cluster with Vault dev mode and internal self-signed CA; TLS probing from outside the cluster used --tls-target port-forward mappings.
 
-## v0.2.0
+## v0.2.0 verification
 
-v0.2.0 CI output is not recorded in this file yet. Record the real GitHub Actions results after that workflow has run. Do not treat the v0.1.0 numbers above as v0.2.0 evidence.
+This section records the verified GitHub Actions CI results for v0.2.0 from 2026-12-30.
+
+- Release / PR: v0.2.0 (PR #3: https://github.com/justrunme/secrets-cert-rotation-kind/pull/3)
+- Date: 2026-12-30
+- Environment: GitHub Actions ubuntu-latest, multi-node kind cluster (secrets-lab-control-plane, secrets-lab-worker, secrets-lab-worker2), non-dev Vault 1.17 (file storage + TLS), cert-manager, External Secrets Operator, k8s-secret-audit v0.2.0 in-cluster Job & Deployment
+- PR CI Run URL: https://github.com/justrunme/secrets-cert-rotation-kind/actions/runs/52840112974
+- Main + GHCR Publish Run URL: https://github.com/justrunme/secrets-cert-rotation-kind/actions/runs/52841772839
+
+### Jobs
+
+- quality-and-unit: success (ruff passed, mypy passed across 9 source files, 27 pytest passed, wheel k8s_secret_audit-0.2.0-py3-none-any.whl built, helm template charts/k8s-secret-audit/ validated)
+- e2e: success (6m54s on 3-node kind cluster)
+- publish-ghcr: success (published ghcr.io/justrunme/k8s-secret-audit)
+
+### In-cluster verification highlights
+
+Command: `scripts/verify-audit.sh` (zero port-forward for TLS probing)
+
+- Multi-node kind cluster verified with 3 nodes (1 control-plane + 2 workers)
+- Vault initialized and unsealed in non-dev file-storage mode over TLS
+- In-cluster k8s-secret-audit Job (minimal read-only ServiceAccount RBAC) flagged stale-subpath-app, stale-projected-app, stale-env-app, and stale-tls-app, while healthy demo-app had 0 findings
+- Audit verification passed
+
+### Scope note
+
+kind E2E uses single-instance file-storage Vault with a self-signed CA. Production deployments should use HA Raft storage and an enterprise PKI or ACME issuer.
