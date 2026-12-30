@@ -21,6 +21,8 @@ build/
 kubeconfig
 *.kubeconfig
 .kind/
+audit.sarif
+audit.json
 
 # Editor
 .idea/
